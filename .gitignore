@@ -1,0 +1,22 @@
+# Secrets — never commit real keys
+include/secrets.h
+arduino/CYDWeather/secrets.h
+
+# Build artifacts
+.pio/
+.vscode/
+.idea/
+tools/__pycache__/
+tools/preview_cache/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.bin
+!data/cert/*.bin
+*.map
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*~

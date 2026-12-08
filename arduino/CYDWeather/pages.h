@@ -42,14 +42,15 @@ void pgAlertsDraw(bool); bool pgAlertsEv(const TouchEv&);
 void pgRadarDraw(bool); bool pgRadarEv(const TouchEv&); int pgRadarMenu(const char**); void pgRadarPick(int, const TouchEv&);
 void pgVecDraw(bool); bool pgVecEv(const TouchEv&);
 void pgMapDraw(bool); bool pgMapEv(const TouchEv&); int pgMapMenu(const char**); void pgMapPick(int, const TouchEv&);
-void pgGpsDraw(bool); int pgGpsMenu(const char**); void pgGpsPick(int, const TouchEv&);
+void pgGpsDraw(bool); bool pgGpsEv(const TouchEv&); int pgGpsMenu(const char**); void pgGpsPick(int, const TouchEv&);
 void pgQuakeDraw(bool); bool pgQuakeEv(const TouchEv&);
 void pgSpaceDraw(bool);
 void pgCmeDraw(bool);
 void pgSunDraw(bool); bool pgSunEv(const TouchEv&);
 void pgSkyDraw(bool);
 void pgLaunchDraw(bool);
-void pgGrokDraw(bool); bool pgGrokEv(const TouchEv&);
+void pgGrokDraw(bool); bool pgGrokEv(const TouchEv&); void pgGrokLeave();
+void pgSysDraw(bool); bool pgSysEv(const TouchEv&);
 
 // system screens
 void settingsMenu();

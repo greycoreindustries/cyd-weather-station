@@ -31,6 +31,49 @@ static void nowClock() {
   txt(t, SCR_W - 6, 20, TH.fg, TH.big, textdatum_t::top_right);
   txt(up(d), SCR_W - 6, 50, TH.dim, TH.small, textdatum_t::top_right);
 }
+// Temperature colour bands (deg F, whatever the display unit).
+static uint16_t tempColor(float f) {
+  if (f < 40) return lgfx::color565(70, 140, 255);      // blue
+  if (f < 60) return lgfx::color565(0, 200, 190);       // blue-green
+  if (f < 80) return lgfx::color565(70, 220, 70);       // green
+  if (f < 90) return lgfx::color565(255, 225, 0);       // yellow
+  if (f < 100) return lgfx::color565(255, 140, 0);      // orange
+  return lgfx::color565(255, 40, 40);                   // red
+}
+// Precip type: 4 thunder, 3 ice / freezing rain, 2 snow, 1 rain, 0 none. WMO code first, then NWS text.
+static int wxKindWmo(int c) {
+  if (c >= 95) return 4;
+  if (c == 56 || c == 57 || c == 66 || c == 67) return 3;
+  if ((c >= 71 && c <= 77) || c == 85 || c == 86) return 2;
+  if ((c >= 51 && c <= 55) || (c >= 61 && c <= 65) || (c >= 80 && c <= 82)) return 1;
+  return 0;
+}
+static int wxKindText(const char* t) {
+  if (!t || !*t) return 0;
+  char b[48]; strlcpy(b, up(t), sizeof(b));
+  if (strstr(b, "THUNDER") || strstr(b, "T-STORM") || strstr(b, "TSTORM")) return 4;
+  if (strstr(b, "FREEZING") || strstr(b, "SLEET") || strstr(b, "ICE")) return 3;
+  if (strstr(b, "SNOW") || strstr(b, "FLURR") || strstr(b, "BLIZZARD")) return 2;
+  if (strstr(b, "RAIN") || strstr(b, "SHOWER") || strstr(b, "DRIZZLE")) return 1;
+  return 0;
+}
+static void wxIcon(int x, int y, int kind, bool dim) {     // 30 x 30 box, top-left at x,y
+  uint16_t cloud = dim ? TH.dim : lgfx::color565(200, 205, 215);
+  uint16_t rain = dim ? TH.dim : lgfx::color565(80, 150, 255), snow = dim ? TH.dim : lgfx::color565(235, 240, 255);
+  uint16_t ice = dim ? TH.dim : lgfx::color565(120, 230, 255), bolt = dim ? TH.dim : lgfx::color565(255, 220, 0);
+  tft.fillCircle(x + 10, y + 11, 6, cloud); tft.fillCircle(x + 18, y + 8, 8, cloud); tft.fillCircle(x + 24, y + 12, 5, cloud);
+  tft.fillRect(x + 6, y + 11, 21, 6, cloud);
+  switch (kind) {
+    case 1: for (int i = 0; i < 3; i++) { int bx = x + 9 + i * 7; tft.drawLine(bx, y + 20, bx - 3, y + 28, rain); tft.drawLine(bx + 1, y + 20, bx - 2, y + 28, rain); } break;
+    case 2: for (int i = 0; i < 3; i++) { int bx = x + 8 + i * 8, by = y + 24 - (i & 1) * 2;
+              tft.drawLine(bx - 3, by, bx + 3, by, snow); tft.drawLine(bx, by - 3, bx, by + 3, snow); tft.drawLine(bx - 2, by - 2, bx + 2, by + 2, snow); tft.drawLine(bx - 2, by + 2, bx + 2, by - 2, snow); } break;
+    case 3: tft.drawLine(x + 9, y + 20, x + 6, y + 26, rain); tft.drawLine(x + 21, y + 20, x + 18, y + 26, rain);
+            for (int i = 0; i < 2; i++) { int bx = x + 13 + i * 2, by = y + 23; tft.fillTriangle(bx, by - 3, bx - 3, by, bx + 3, by, ice); tft.fillTriangle(bx, by + 3, bx - 3, by, bx + 3, by, ice); }
+            tft.drawFastHLine(x + 4, y + 29, 22, ice); break;
+    case 4: tft.fillTriangle(x + 17, y + 15, x + 10, y + 24, x + 16, y + 23, bolt); tft.fillTriangle(x + 16, y + 21, x + 21, y + 21, x + 12, y + 30, bolt); break;
+  }
+}
+
 void pgNowDraw(bool full) {
   if (!full) { nowClock(); return; }
   clearContent();
@@ -41,9 +84,12 @@ void pgNowDraw(bool full) {
   txtf(6, 20, TH.dim, TH.small, textdatum_t::top_left, "%s  [%c]", up(L.name), L.src);
   // temperature
   if (c.ok) {
-    String t = fmtTemp(c.t);
-    if (TH.hugeDigitsOnly) { tft.setFont(TH.huge); tft.setTextSize(0.75f); tft.setTextDatum(textdatum_t::top_left); tft.setTextColor(TH.fg); tft.drawString(t.c_str(), 6, 30); int w = tft.textWidth(t.c_str()); tft.setTextSize(1); degreeMark(6 + w + 6, 34, 3, TH.fg); txt(S.metric ? "C" : "F", 6 + w + 12, 32, TH.fg, TH.body); }
-    else { txt(t.c_str(), 6, 30, TH.fg, TH.huge); tft.setFont(TH.huge); int w = tft.textWidth(t.c_str()); degreeMark(6 + w + 6, 35, 3, TH.fg); txt(S.metric ? "C" : "F", 6 + w + 12, 33, TH.dim, TH.body); }
+    String t = fmtTemp(c.t); uint16_t tc = tempColor(c.t); int w;    // CUR.t is always deg F (Open-Meteo is asked for fahrenheit)
+    if (TH.hugeDigitsOnly) { tft.setFont(TH.huge); tft.setTextSize(0.75f); tft.setTextDatum(textdatum_t::top_left); tft.setTextColor(tc); tft.drawString(t.c_str(), 6, 30); w = tft.textWidth(t.c_str()); tft.setTextSize(1); degreeMark(6 + w + 6, 34, 3, tc); txt(S.metric ? "C" : "F", 6 + w + 12, 32, tc, TH.body); }
+    else { txt(t.c_str(), 6, 30, tc, TH.huge); tft.setFont(TH.huge); w = tft.textWidth(t.c_str()); degreeMark(6 + w + 6, 35, 3, tc); txt(S.metric ? "C" : "F", 6 + w + 12, 33, TH.dim, TH.body); }
+    // precip icon: what is falling now (WMO code), else what the current NWS period calls for (drawn dimmer)
+    int kNow = wxKindWmo(c.wcode), kFc = f->n ? wxKindText(f->p[0].text) : 0;
+    if (kNow || kFc) wxIcon(6 + w + 28, 30, kNow ? kNow : kFc, !kNow);
   } else txt("--", 6, 30, TH.low, TH.huge);
   nowClock();
   // conditions line
@@ -261,7 +307,8 @@ static void runTakeover(const char* title, const char* line2, const char* line3,
 }
 
 void takeoverCheck() {
-  Alert* hit = nullptr; Alert* a = new Alert(); Sbw w{}; bool sbwHit = false;
+  static Alert sa;                         // UI thread only; static so this once-a-second check never touches the heap
+  Alert* a = &sa; Alert* hit = nullptr; Sbw w{}; bool sbwHit = false;
   {
     DataLock l;
     for (int i = 0; i < AL.n; i++) if (AL.a[i].level >= 4 && !acked(AL.a[i].hash) && (!AL.a[i].expires || AL.a[i].expires > nowUtc())) { *a = AL.a[i]; hit = a; break; }
@@ -285,7 +332,6 @@ void takeoverCheck() {
     snprintf(l3, sizeof(l3), "UNTIL %s%s", e, w.emergency ? "  TORNADO EMERGENCY" : w.pds ? "  PDS" : "");
     runTakeover("TORNADO WARNING", l2, l3, w.poly, w.npts, w.id);
   }
-  delete a;
 }
 
 void testTakeover() {
@@ -311,7 +357,11 @@ void alertIndicators() {
     int target;
     switch (S.bright) {
       case BR_LOW: target = 40; break; case BR_MED: target = 130; break; case BR_HIGH: target = 255; break;
+#if CYD_BOARD_ELEGOO
+      default: target = 200; break;     // IO34 is the battery divider on this board, not an LDR
+#else
       default: { int ldr = analogRead(PIN_LDR); target = constrain(map(ldr, 0, 600, 255, 25), 25, 255); }   // CYD LDR reads ~0 in bright light
+#endif
     }
     if (lvl >= 3) target = 255;
     bl = (bl * 2 + target) / 3; tft.setBrightness(bl);

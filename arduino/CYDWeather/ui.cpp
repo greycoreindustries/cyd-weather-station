@@ -75,6 +75,7 @@ void label(int x, int y, const char* k, const char* v, uint16_t vc) {
 }
 
 // ---------------------------------------------------------------- status bar
+int16_t g_barNextX = 120;
 void statusBar(const char* name, int idx, int count, bool force) {
   static char last[64] = "";
   char tbuf[8] = "--:--";
@@ -89,7 +90,16 @@ void statusBar(const char* name, int idx, int count, bool force) {
   tft.startWrite();
   tft.fillRect(0, 0, SCR_W, BAR_H, alertLvl >= 3 && blink ? TH.warn : TH.bg);
   uint16_t fg = alertLvl >= 3 && blink ? C(0xFFFFFF) : TH.fg;
-  txtf(4, 1, fg, TH.body, textdatum_t::top_left, "%s", up(name));
+  // [<] NAME [>]: tap the boxes to step pages (hit zones are taller than the 16 px bar, see main.cpp)
+  auto arrowBox = [&](int bx, bool left) {
+    tft.drawRect(bx, 1, 22, BAR_H - 3, fg);
+    int cy = BAR_H / 2 - 1;
+    if (left) tft.fillTriangle(bx + 7, cy, bx + 14, cy - 4, bx + 14, cy + 4, fg); else tft.fillTriangle(bx + 15, cy, bx + 8, cy - 4, bx + 8, cy + 4, fg);
+  };
+  arrowBox(0, true);
+  tft.setFont(TH.body); int nameW = tft.textWidth(up(name));
+  txtf(27, 1, fg, TH.body, textdatum_t::top_left, "%s", up(name));
+  g_barNextX = 27 + nameW + 5; arrowBox(g_barNextX, false);
   // right side, right-to-left
   int x = SCR_W - 3;
   txt(tbuf, x, 1, fg, TH.body, textdatum_t::top_right); x -= tft.textWidth(tbuf) + 8;
@@ -111,7 +121,7 @@ void statusBar(const char* name, int idx, int count, bool force) {
     x -= 18;
   }
   // page position dots
-  int dx = 4 + tft.textWidth(up(name)) + 8;
+  int dx = g_barNextX + 28;
   tft.setFont(TH.body);
   for (int i = 0; i < count && dx + i * 5 < x - 6; i++) tft.fillRect(dx + i * 5, 7, 3, 3, i == idx ? fg : TH.line);
   tft.drawFastHLine(0, BAR_H - 1, SCR_W, TH.line);
@@ -142,42 +152,84 @@ void toast(const char* m, uint16_t col) {
 }
 bool toastExpired() { if (g_toastUntil && millis() > g_toastUntil) { g_toastUntil = 0; return true; } return false; }
 
-void uiIdle() { gpsLoop(); delay(8); }
+void (*g_uiIdleHook)() = nullptr; void (*g_uiRedrawHook)() = nullptr; void (*g_uiKeyHook)() = nullptr;
+void uiIdle() { gpsLoop(); serialCliPoll(); if (g_uiIdleHook) g_uiIdleHook(); delay(8); }
 
-static void waitUp() { int x, y; uint32_t t = millis(); while (millis() - t < 120) { if (touchRead(x, y)) t = millis(); uiIdle(); } }
+static void waitUp() { int x, y; uint32_t t = millis(); while (millis() - t < 120) { if (touchRead(x, y)) t = millis(); uiIdle(); } touchReset(); }
 static TouchEv nextEvent() { for (;;) { TouchEv e = touchPoll(); if (e.type != EV_NONE) return e; uiIdle(); } }
 
-// Full-screen list menu. Swipe up/down or use the arrows to scroll.
+// Full-screen list menu.
+//  * drag the list up/down to scroll it (it follows the finger, one row per 42 px)
+//  * or grab the wide scroll bar on the right (44 px) and drag/tap it: the list jumps to that position
+//  * a row is selected only by a TAP: short press, finger moved under 14 px. Once a drag starts the tap is cancelled.
+//  * BACK (or swipe right) leaves
 int menuRun(const char* title, const char* const* items, int n, int sel) {
-  const int top = 30, ih = 30, vis = (SCR_H - top) / ih;
-  int first = sel > vis - 1 ? sel - vis + 1 : 0;
+  const int top = 44, ih = 42, vis = (SCR_H - top) / ih;
+  const bool bar = n > vis; const int SBW = bar ? 44 : 0, listW = SCR_W - SBW;
+  const int trackY = top, trackH = SCR_H - top, thumbH = bar ? max(36, trackH * vis / n) : trackH;
+  const Btn backBtn = {4, 2, 88, 40};
+  const int maxFirst = max(0, n - vis);
+  int first = constrain(sel > vis - 1 ? sel - vis + 1 : 0, 0, maxFirst);
   waitUp();
-  for (;;) {
-    tft.startWrite(); tft.fillScreen(TH.bg);
-    txt(up(title), 8, 6, TH.fg, TH.title);
-    txt("X", SCR_W - 14, 6, TH.dim, TH.title, textdatum_t::top_center);
-    tft.drawFastHLine(0, top - 2, SCR_W, TH.line);
+  auto drawList = [&]() {
+    tft.startWrite();
+    tft.fillRect(0, top, SCR_W, SCR_H - top, TH.bg);
     for (int i = 0; i < vis && first + i < n; i++) {
-      int k = first + i, y = top + i * ih;
-      bool s = k == sel;
-      if (s) tft.fillRect(0, y, SCR_W, ih - 2, TH.panel);
-      tft.drawFastHLine(8, y + ih - 2, SCR_W - 16, TH.line);
-      txt(items[k], 12, y + ih / 2 - 1, s ? TH.fg : TH.fg, TH.body, textdatum_t::middle_left);
+      int k = first + i, y = top + i * ih; bool s = k == sel;
+      if (s) tft.fillRect(0, y, listW, ih - 2, TH.panel);
+      tft.drawFastHLine(8, y + ih - 2, listW - 16, TH.line);
+      tft.setClipRect(0, y, listW - 4, ih); txt(items[k], 12, y + ih / 2 - 1, TH.fg, TH.body, textdatum_t::middle_left); tft.clearClipRect();
       if (s) tft.fillRect(0, y, 3, ih - 2, TH.fg);
     }
-    if (first > 0) txt("^", SCR_W - 12, top + 4, TH.dim, TH.body, textdatum_t::top_center);
-    if (first + vis < n) txt("v", SCR_W - 12, SCR_H - 18, TH.dim, TH.body, textdatum_t::top_center);
+    if (bar) {
+      int tx = SCR_W - SBW + 4, tw = SBW - 6;
+      tft.fillRect(tx, trackY + 2, tw, trackH - 4, TH.panel); tft.drawRect(tx, trackY + 2, tw, trackH - 4, TH.line);
+      int ty = trackY + 2 + (trackH - 4 - thumbH) * first / max(1, maxFirst);
+      tft.fillRect(tx + 3, ty + 2, tw - 6, thumbH - 4, TH.dim);
+      for (int g = -1; g <= 1; g++) tft.drawFastHLine(tx + 10, ty + thumbH / 2 + g * 4, tw - 20, TH.bg);   // grip lines
+    }
     tft.endWrite();
-    TouchEv e = nextEvent();
-    if (e.type == EV_SWIPE_U) first = min(max(0, n - vis), first + vis - 1);
-    else if (e.type == EV_SWIPE_D) first = max(0, first - (vis - 1));
-    else if (e.type == EV_TAP || e.type == EV_LONG) {
-      if (e.y < top) { if (e.x > SCR_W - 50) { waitUp(); return -1; } continue; }
-      if (e.x > SCR_W - 30 && e.y < top + 30 && first > 0) { first = max(0, first - (vis - 1)); continue; }
-      if (e.x > SCR_W - 30 && e.y > SCR_H - 30 && first + vis < n) { first = min(max(0, n - vis), first + vis - 1); continue; }
-      int k = first + (e.y - top) / ih;
-      if (k >= 0 && k < n) { waitUp(); return k; }
-    } else if (e.type == EV_SWIPE_R) { waitUp(); return -1; }
+  };
+  tft.startWrite(); tft.fillScreen(TH.bg);
+  drawBtn(backBtn, "BACK");
+  txt(up(title), SCR_W / 2 + 30, 22, TH.fg, TH.title, textdatum_t::middle_center);
+  tft.drawFastHLine(0, top - 2, SCR_W, TH.line);
+  tft.endWrite();
+  drawList();
+  enum { M_NONE, M_HEADER, M_LIST, M_BAR } mode = M_NONE;
+  int sx = 0, sy = 0, lx = 0, ly = 0, dev = 0, startFirst = 0; uint32_t t0 = 0, last = 0; bool down = false, dragging = false;
+  for (;;) {
+    int x, y; bool now = touchRead(x, y); uint32_t ms = millis();
+    if (now) {
+      last = ms;
+      if (!down) {
+        down = true; dragging = false; sx = lx = x; sy = ly = y; dev = 0; t0 = ms; startFirst = first;
+        mode = y < top ? M_HEADER : (bar && x >= SCR_W - SBW) ? M_BAR : M_LIST;
+      } else { lx = (lx * 3 + x) / 4; ly = (ly * 3 + y) / 4; dev = max(dev, max(abs(lx - sx), abs(ly - sy))); }
+      if (dev > 14) dragging = true;
+      int nf = first;
+      if (mode == M_BAR) nf = constrain((int)lroundf((float)(ly - trackY - thumbH / 2) * maxFirst / max(1, trackH - thumbH)), 0, maxFirst);
+      else if (mode == M_LIST && dragging) nf = constrain(startFirst - (int)lroundf((float)(ly - sy) / ih), 0, maxFirst);
+      if (nf != first) { first = nf; drawList(); }
+      uiIdle(); continue;
+    }
+    if (down && ms - last > 40) {               // released
+      down = false; uint32_t dur = last - t0; int dx = lx - sx, dy = ly - sy;
+      if (mode == M_BAR) { Serial.printf("[menu] scrollbar -> first %d\n", first); continue; }
+      if (dragging && dx > 60 && abs(dy) < 40) { waitUp(); touchReset(); return -1; }     // swipe right = back
+      if (dragging || dur > 600) { Serial.printf("[menu] drag/hold ignored (moved %d px, %lu ms)\n", dev, (unsigned long)dur); continue; }
+      if (mode == M_HEADER) {
+        if (hit(backBtn, sx, sy) || sx < 120) { Serial.printf("[menu] hit back\n"); waitUp(); touchReset(); return -1; }
+        continue;
+      }
+      int k = first + (sy - top) / ih;
+      if (sx < listW && k >= first && k < first + vis && k < n) {
+        Serial.printf("[menu] hit item %d '%s' at %d,%d\n", k, items[k], sx, sy);
+        waitUp(); touchReset(); return k;
+      }
+      continue;
+    }
+    uiIdle();
   }
 }
 
@@ -189,22 +241,25 @@ bool keyboardRun(const char* title, char* buf, size_t cap, bool password) {
     {"!@#$%^&*()", "~`+=[]{}\\|", "<>/?;:'\",.", "-_.,!?@#&*"},
   };
   int layer = 0; bool show = !password; size_t len = strlen(buf);
-  const int ky = 40, kh = 36, kw = 32;
+  const int ky = 72, kh = 32, kw = 32;
+  const Btn backBtn = {4, 2, 88, 40};
+  const Btn showBtn = {SCR_W - 92, 2, 88, 40};
   char work[129]; strlcpy(work, buf, sizeof(work)); if (cap > sizeof(work)) cap = sizeof(work);
   waitUp();
   bool redraw = true;
   for (;;) {
     if (redraw) {
       tft.startWrite(); tft.fillScreen(TH.bg);
-      txt(up(title), 4, 2, TH.dim, TH.small);
-      tft.drawRect(2, 12, SCR_W - 4, 24, TH.fg);
+      drawBtn(backBtn, "BACK");
+      if (password) drawBtn(showBtn, show ? "HIDE" : "SHOW");
+      txt(up(title), SCR_W / 2, 22, TH.dim, TH.small, textdatum_t::middle_center);
+      tft.drawRect(4, 44, SCR_W - 8, 24, TH.fg);
       char shown[129]; size_t n = strlen(work);
       for (size_t i = 0; i < n; i++) shown[i] = show ? work[i] : '*';
       shown[n] = 0;
-      tft.setFont(TH.body); const char* vis = shown; while (tft.textWidth(vis) > SCR_W - 60 && *vis) vis++;
-      txt(vis, 8, 24, TH.fg, TH.body, textdatum_t::middle_left);
-      tft.drawFastVLine(8 + tft.textWidth(vis) + 1, 16, 16, TH.fg);
-      if (password) txt(show ? "HIDE" : "SHOW", SCR_W - 6, 24, TH.dim, TH.small, textdatum_t::middle_right);
+      tft.setFont(TH.body); const char* vis = shown; while (tft.textWidth(vis) > SCR_W - 20 && *vis) vis++;
+      txt(vis, 8, 56, TH.fg, TH.body, textdatum_t::middle_left);
+      tft.drawFastVLine(8 + tft.textWidth(vis) + 1, 48, 16, TH.fg);
       for (int r = 0; r < 4; r++) for (int c = 0; c < 10; c++) {
         int x = c * kw, y = ky + r * kh; char k[2] = {L[layer][r][c], 0};
         if ((uint8_t)k[0] > 127) k[0] = '?';
@@ -219,23 +274,30 @@ bool keyboardRun(const char* title, char* buf, size_t cap, bool password) {
         txt(bl[i], (bx[i] + bx[i + 1]) / 2, y + (SCR_H - y) / 2, i == 4 ? TH.fg : TH.dim, TH.body, textdatum_t::middle_center);
       }
       tft.endWrite(); redraw = false;
+      if (g_uiRedrawHook) g_uiRedrawHook();
     }
     TouchEv e = nextEvent();
-    if (e.type == EV_SWIPE_R && e.y < ky) { waitUp(); return false; }
+    if (e.type == EV_SWIPE_R) { waitUp(); return false; }
     if (e.type != EV_TAP) continue;
-    if (e.y < ky) { if (password && e.x > SCR_W - 50) { show = !show; redraw = true; } continue; }
+    if (e.y < 44) {
+      if (hit(backBtn, e.x, e.y)) { Serial.printf("[kb] back\n"); waitUp(); return false; }
+      if (password && hit(showBtn, e.x, e.y)) { show = !show; redraw = true; }
+      continue;
+    }
+    if (e.y < ky) continue;
     if (e.y < ky + 4 * kh) {
       int r = (e.y - ky) / kh, c = e.x / kw; char ch = L[layer][r][min(c, 9)];
       if ((uint8_t)ch > 127) continue;
       len = strlen(work); if (len + 1 < cap) { work[len] = ch; work[len + 1] = 0; }
+      if (g_uiKeyHook) g_uiKeyHook();
       if (layer == 1) layer = 0;
       redraw = true; continue;
     }
     int x = e.x;
     if (x < 48) layer = layer == 1 ? 0 : 1;
     else if (x < 96) layer = layer == 2 ? 0 : 2;
-    else if (x < 208) { len = strlen(work); if (len + 1 < cap) { work[len] = ' '; work[len + 1] = 0; } }
-    else if (x < 256) { len = strlen(work); if (len) work[len - 1] = 0; else { waitUp(); return false; } }
+    else if (x < 208) { len = strlen(work); if (len + 1 < cap) { work[len] = ' '; work[len + 1] = 0; } if (g_uiKeyHook) g_uiKeyHook(); }
+    else if (x < 256) { len = strlen(work); if (len) work[len - 1] = 0; if (g_uiKeyHook) g_uiKeyHook(); }
     else { strlcpy(buf, work, cap); waitUp(); return true; }
     redraw = true;
   }

@@ -5,8 +5,8 @@
 #pragma once
 
 // ---- Grok Bot "ask" button ------------------------------------------
-// Grok Bot app -> the bot -> Routines -> the desk-buddy webhook routine
-// -> copy the *webhook URL* and the *sender key* and paste them here.
+// Grok Bot app -> the bot -> Routines -> "ESP32 desk buddy: Grok Bot"
+// webhook routine -> copy the *webhook URL* and the *sender key* and paste them here.
 #define GROK_WEBHOOK         "PASTE_GROK_BOT_WEBHOOK_URL_HERE"
 #define GROKBOT_SENDER_KEY   "PASTE_GROKBOT_SENDER_KEY_HERE"
 

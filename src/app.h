@@ -3,6 +3,7 @@
 #pragma once
 #include <Arduino.h>
 #include <time.h>
+#include <Preferences.h>
 #include "config.h"
 #include "display.h"
 
@@ -26,12 +27,18 @@ struct Settings {
   uint8_t vecRange = 1;
   uint8_t mapZoom = 16;
   uint8_t sunImg = 0;
-  int16_t cal[4] = {200, 3700, 240, 3800};   // touch raw xmin,xmax,ymin,ymax
-  bool    calSwap = true;    // CYD in landscape: screen X follows the raw Y channel
+  int16_t cal[4] = {495, 3398, 721, 3448};   // raw at left, right, top, bottom (Elegoo's own landscape values; may be decreasing)
+  bool    calSwap = true;    // CYD landscape: screen X follows the raw "0x90" channel
+  bool    calInvX = false;   // flip after map; USB-C boards sometimes need this
+  bool    calInvY = false;
+  bool    calibrated = false;
+  uint8_t calVer = 2;        // bumping the struct size also discards old, wrong cal blobs
 };
 extern Settings S;
 void settingsLoad();
 void settingsSave();
+// Open NVS read-write so a missing namespace is created quietly (read-only begin() spams NOT_FOUND).
+bool prefsOpen(Preferences& p, const char* ns);
 
 // ------------------------------------------------------------ geo points
 struct GeoPt { float lat, lon; };
@@ -44,6 +51,7 @@ void pointsSave();
 bool setHomeHere(const GeoPt& p);
 bool addWaypoint(const GeoPt& p);
 void deleteWaypoint(int i);
+void clearWaypoints();
 void clearTrack();
 void trackAdd(const GeoPt& p);
 
@@ -127,7 +135,7 @@ struct Sats {
 };
 #define MAX_LAUNCH 5
 struct Launch { char name[52]; time_t net; char status[10]; };
-struct Launches { bool ok = false; time_t updated = 0; uint8_t n = 0; Launch l[MAX_LAUNCH]; bool shipOk = false; Launch ship; };
+struct Launches { bool ok = false; time_t updated = 0; uint8_t n = 0; Launch l[MAX_LAUNCH]; bool shipOk = false; Launch ship; bool shipChecked = false; int16_t shipErr = 0; };
 
 struct Grok { uint8_t state = 0; /*0 idle 1 sending 2 waiting 3 reply 4 error*/ char asked[96] = ""; char reply[1200] = ""; time_t at = 0; };
 
@@ -139,6 +147,15 @@ extern volatile uint32_t g_dataGen;      // bumps whenever any dataset changes (
 
 // ------------------------------------------------------------ net
 void dataInit();
+void diagBegin();                    // terminate handler, failed-alloc log, non-throwing operator new
+void heapLog(const char* tag);       // "[heap] tag dram=free/max min= int=free/max"
+// "Internal" heap (ESP.getFreeHeap) also counts ~47 KB of IRAM that plain malloc() can never use, so it overstates
+// what TLS and the UI can get by about 2x. These two measure the 8-bit DRAM heap that malloc/new really draw from.
+uint32_t heapFree8();
+uint32_t heapMax8();
+void heapJobBegin();                 // start a per-job low-water mark (sampled every 5 ms from an esp_timer)
+void heapSample();                   // fold the current 8-bit free heap into the per-job low-water mark
+uint32_t heapJobMin();               // lowest 8-bit free heap seen since heapJobBegin() (sampled at every progress pulse + every failed allocation)
 void netBegin();
 extern volatile int g_pageVisible;
 bool wifiUp();
@@ -146,13 +163,22 @@ int  wifiRssi();
 void wifiSaveNetwork(const char* ssid, const char* pass);
 void wifiForget(const char* ssid);
 int  wifiSavedList(char out[][33], int max);
+bool wifiGetPass(const char* ssid, char* out, size_t cap);  // false if unknown
 void wifiConnectNow();
+// Blocking scan. Caller must hold netLock. Returns AP count (>= 0) or a negative
+// scanNetworks code (-1 running, -2 failed). -4 means the caller failed to take the lock
+// (used by UI/Serial helpers; wifiScanLocked itself is only called with the lock held).
+int  wifiScanLocked();
 bool netLock(uint32_t waitMs);      // one HTTPS fetch at a time
 void netUnlock();
 extern volatile bool g_uiWantsNet;  // long background downloads abort when the UI needs the radio
 struct HttpResult { int code; int len; };
 // GET url, hand the body stream to fn. Caller must hold netLock.
-bool httpGet(const char* url, const std::function<bool(Stream&, int)>& fn, int* codeOut = nullptr, const char* accept = nullptr);
+// maxBytes / maxMs are hard limits on the body read: the stream reports EOF when either is hit.
+bool httpGet(const char* url, const std::function<bool(Stream&, int)>& fn, int* codeOut = nullptr, const char* accept = nullptr, uint32_t maxBytes = 400000, uint32_t maxMs = 40000);
+// Several GETs to one HTTPS host over one TLS session (map tiles). fn(i, httpCode, body, len) per path; returns the
+// number of 200 responses fn accepted, or -1 if no session could be opened. Caller must hold netLock.
+int httpGetMany(const char* host, const char* const* paths, int n, const std::function<bool(int, int, Stream&, int)>& fn, uint32_t maxMs = 45000);
 void netKick(int job);              // ask for an immediate refresh of a job
 bool grokAsk(const char* text);
 time_t nowUtc();
@@ -169,7 +195,7 @@ time_t sdFileAge(const char* path);   // seconds since written, or -1
 void sdMkdirs(const char* path);
 
 // ------------------------------------------------------------ jpeg
-struct JpegOpts { int x = 0, y = 0; int clipX = 0, clipY = BAR_H, clipW = SCR_W, clipH = SCR_H - BAR_H; int maxW = SCR_W; bool keyBlack = false; uint8_t keyThresh = 48; int cropTop = 0; bool center = true; int boxW = 0, boxH = 0; };
+struct JpegOpts { int x = 0, y = 0; int clipX = 0, clipY = BAR_H, clipW = SCR_W, clipH = SCR_H - BAR_H; int maxW = SCR_W; bool keyBlack = false; uint8_t keyThresh = 48; int cropTop = 0; bool center = true; int boxW = 0, boxH = 0; uint8_t up = 1; /* pixel-repeat 1/2/4/8 (over-zoomed map tiles) */ };
 bool jpegDrawStream(Stream& s, int len, const JpegOpts& o);
 bool jpegDrawFile(const char* path, const JpegOpts& o);
 // Fetch url (via SD cache if a card is present) and draw it. Takes the net lock itself.

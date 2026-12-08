@@ -66,6 +66,8 @@ static void drawOverlays(const GeoView& v, bool rings) {
   for (int i = 0; i < al->n; i++) if (al->a[i].npts >= 3) geoPoly(v, al->a[i].poly, al->a[i].npts, levelColor(al->a[i].level), true);
   if (rings) { float step = v.w * v.milesPerPx() / 6; step = step > 40 ? roundf(step / 25) * 25 : step > 10 ? roundf(step / 10) * 10 : roundf(step); geoRings(v, L.lat, L.lon, max(step, 1.f), 3, TH.line, true); }
   if (g_homeSet && L.src != 'H') houseIcon(v.sx(g_home.lon), v.sy(g_home.lat), TH.info);
+  for (int i = 0; i < g_wpCount; i++) { int x = v.sx(g_wp[i].lon), y = v.sy(g_wp[i].lat); if (x < v.x || y < v.y || x >= v.x + v.w || y >= v.y + v.h) continue;
+    tft.fillTriangle(x, y - 4, x - 3, y, x + 3, y, TH.fg); tft.fillTriangle(x, y + 4, x - 3, y, x + 3, y, TH.fg); }
   youMarker(v.sx(L.lon), v.sy(L.lat), TH.fg);
   delete sb; delete al;
 }
@@ -180,6 +182,82 @@ static inline double mlon(double x, int z) { return x / (256.0 * (1 << z)) * 360
 static inline double mlat(double y, int z) { double n = M_PI - 2 * M_PI * y / (256.0 * (1 << z)); return 180 / M_PI * atan(0.5 * (exp(n) - exp(-n))); }
 static const Btn BZ_IN = {250, 22, 30, 28}, BZ_OUT = {250, 54, 30, 28}, BZ_FOL = {250, 86, 30, 28};
 
+// Base map: USGS National Map "USGSTopo" tiles (public domain, US coverage, baseline 256 px JPEG of ~10-25 KB, cached
+// levels 0-16). Fetched on demand over one keep-alive TLS session and kept on the SD card as /tiles/{z}/{x}/{y}.jpg (the
+// same layout tools/fetch_tiles.py writes), so each tile is downloaded once. Without a card tiles are streamed straight
+// to the screen and the map only re-renders after a bigger move. Above z16 the z16 tile is pixel-doubled.
+#define TILE_HOST "basemap.nationalmap.gov"
+#define TILE_PATH "/arcgis/rest/services/USGSTopo/MapServer/tile/%d/%d/%d"     // z / y / x
+#define TILE_MAXZ 16
+struct TileMiss { int8_t z; int32_t x, y; uint32_t at; };
+static TileMiss g_tileMiss[24]; static int g_tileMissN = 0;
+static bool tileMissed(int z, int x, int y) {
+  for (int i = 0; i < g_tileMissN; i++) if (g_tileMiss[i].z == z && g_tileMiss[i].x == x && g_tileMiss[i].y == y && millis() - g_tileMiss[i].at < 600000) return true;
+  return false;
+}
+static void tileMiss(int z, int x, int y) { TileMiss& m = g_tileMiss[g_tileMissN < 24 ? g_tileMissN++ : (int)(millis() % 24)]; m = {(int8_t)z, x, y, millis()}; }
+static char g_tileNote[28] = "";
+
+// Draws every tile that covers the map area. Returns how many were drawn.
+static int drawTiles(int z, double cxp, double cyp, int ox, int oy) {
+  int tz = min(z, TILE_MAXZ), u = 1 << (z - tz), T = 256 * u, nt = 1 << tz;
+  int tx0 = (int)floor((cxp - ox) / T), tx1 = (int)floor((cxp + SCR_W - ox - 1) / T);
+  int ty0 = (int)floor((cyp - (oy - BAR_H)) / T), ty1 = (int)floor((cyp + (SCR_H - oy) - 1) / T);
+  struct Need { int tx, ty, px, py; bool done; } need[9]; int nn = 0, drawn = 0;
+  for (int ty = ty0; ty <= ty1; ty++) for (int tx = tx0; tx <= tx1 && nn < 9; tx++) {
+    int px = (int)(tx * (double)T - lround(cxp)) + ox, py = (int)(ty * (double)T - lround(cyp)) + oy;
+    need[nn++] = {tx, ty, px, py, false};
+  }
+  auto opts = [&](const Need& n) { JpegOpts o; o.x = n.px; o.y = n.py; o.maxW = 256; o.center = false; o.up = u; return o; };
+  // 1) the SD card
+  int missing = 0;
+  for (int i = 0; i < nn; i++) {
+    Need& n = need[i]; if (n.ty < 0 || n.ty >= nt) continue;      // beyond the poles: left blank
+    int wx = ((n.tx % nt) + nt) % nt; char p[48]; snprintf(p, sizeof(p), "/tiles/%d/%d/%d.jpg", tz, wx, n.ty);
+    if (g_sdOk && SD.exists(p) && jpegDrawFile(p, opts(n))) { n.done = true; drawn++; } else missing++;
+  }
+  // 2) the network, one TLS session for all missing tiles
+  if (missing && wifiUp()) {
+    const char* paths[9]; char pbuf[9][72]; int idx[9], np = 0;
+    for (int i = 0; i < nn; i++) { Need& n = need[i]; if (n.done || n.ty < 0 || n.ty >= nt) continue; int wx = ((n.tx % nt) + nt) % nt;
+      if (tileMissed(tz, wx, n.ty)) continue;
+      snprintf(pbuf[np], sizeof(pbuf[np]), TILE_PATH, tz, n.ty, wx); paths[np] = pbuf[np]; idx[np++] = i; }
+    if (np) {
+      tft.fillRect(0, BAR_H + 14, 150, 14, TH.bg); txtf(4, BAR_H + 16, TH.caution, TH.small, textdatum_t::top_left, "LOADING %d TILE%s...", np, np > 1 ? "S" : "");
+      tft.endWrite();
+      g_uiWantsNet = true; bool locked = netLock(20000); g_uiWantsNet = false;
+      if (locked) {
+        int got = httpGetMany(TILE_HOST, paths, np, [&](int k, int code, Stream& s, int len) {
+          Need& n = need[idx[k]]; int wx = ((n.tx % nt) + nt) % nt;
+          if (code != 200 || len <= 0) { Serial.printf("[tiles] z%d %d/%d -> %d\n", tz, wx, n.ty, code); tileMiss(tz, wx, n.ty); return false; }
+          bool ok;
+          if (g_sdOk) {
+            char d[32], p[48], tmp[56]; snprintf(d, sizeof(d), "/tiles/%d/%d", tz, wx); sdMkdirs(d);
+            snprintf(p, sizeof(p), "%s/%d.jpg", d, n.ty); snprintf(tmp, sizeof(tmp), "%s.part", p);
+            File f = SD.open(tmp, FILE_WRITE); ok = (bool)f; int total = 0;
+            if (f) { uint8_t b[512]; while (total < len) { size_t r = s.readBytes((char*)b, min(len - total, (int)sizeof(b))); if (!r) break; f.write(b, r); total += r; } f.close(); }
+            ok = ok && total == len;
+            if (ok) { SD.remove(p); ok = SD.rename(tmp, p); } else SD.remove(tmp);
+            tft.startWrite(); if (ok) ok = jpegDrawFile(p, opts(n)); tft.endWrite();
+            if (!ok) SD.remove(p);
+          } else ok = jpegDrawStream(s, len, opts(n));
+          if (ok) { n.done = true; drawn++; } else tileMiss(tz, wx, n.ty);
+          return ok;
+        });
+        netUnlock();
+        snprintf(g_tileNote, sizeof(g_tileNote), got < 0 ? "TILE SERVER UNREACHABLE" : got < np ? "SOME TILES MISSING" : "");
+      } else strlcpy(g_tileNote, "NET BUSY", sizeof(g_tileNote));
+      tft.startWrite();
+    }
+  } else if (missing && !wifiUp()) strlcpy(g_tileNote, g_sdOk ? "NO WIFI: CACHED TILES ONLY" : "NO WIFI", sizeof(g_tileNote));
+  else g_tileNote[0] = 0;
+  for (int i = 0; i < nn; i++) if (!need[i].done) {
+    const Need& n = need[i]; int cx0 = max(n.px, 0), cy0 = max(n.py, BAR_H), cx1 = min(n.px + T, SCR_W), cy1 = min(n.py + T, SCR_H);
+    if (cx1 > cx0 && cy1 > cy0) tft.fillRect(cx0, cy0, cx1 - cx0, cy1 - cy0, TH.bg);
+  }
+  return drawn;
+}
+
 static void mapCenter(double& la, double& lo) {
   if (g_follow) { if (G.fix) { la = G.lat; lo = G.lon; } else if (g_homeSet) { la = g_home.lat; lo = g_home.lon; } else { Loc L = currentLoc(); la = L.lat; lo = L.lon; } g_mapLat = la; g_mapLon = lo; }
   else { la = g_mapLat; lo = g_mapLon; }
@@ -193,21 +271,12 @@ void pgMapDraw(bool full) {
   auto SY = [&](double lat) { return (int)lround(my(lat, z) - cyp) + oy; };
   // redraw only if we moved a few pixels (or forced)
   int youX = G.fix ? SX(G.lon) : -1, youY = G.fix ? SY(G.lat) : -1;
-  if (!full && abs(youX - g_lastPx) < 4 && abs(youY - g_lastPy) < 4) return;
+  int moveThr = g_sdOk ? 4 : 40;            // without a card every re-render downloads the tiles again
+  if (!full && abs(youX - g_lastPx) < moveThr && abs(youY - g_lastPy) < moveThr) return;
   g_lastPx = youX; g_lastPy = youY;
   tft.startWrite();
   // base layer
-  bool tiles = false;
-  if (g_sdOk) {
-    int tx0 = floor((cxp - ox) / 256), tx1 = floor((cxp + SCR_W - ox) / 256), ty0 = floor((cyp - (oy - BAR_H)) / 256), ty1 = floor((cyp + (SCR_H - oy)) / 256);
-    for (int ty = ty0; ty <= ty1; ty++) for (int tx = tx0; tx <= tx1; tx++) {
-      char p[48]; snprintf(p, sizeof(p), "/tiles/%d/%d/%d.jpg", z, tx, ty);
-      int px = tx * 256 - (int)lround(cxp) + ox, py = ty * 256 - (int)lround(cyp) + oy;
-      if (SD.exists(p)) { JpegOpts o; o.x = px; o.y = py; o.maxW = 256; o.center = false; if (jpegDrawFile(p, o)) { tiles = true; continue; } }
-      int cx0 = max(px, 0), cy0 = max(py, BAR_H), cx1 = min(px + 256, SCR_W), cy1 = min(py + 256, SCR_H);
-      if (cx1 > cx0 && cy1 > cy0) tft.fillRect(cx0, cy0, cx1 - cx0, cy1 - cy0, TH.bg);
-    }
-  } else clearContent();
+  bool tiles = drawTiles(z, cxp, cyp, ox, oy) > 0;
   // metric grid (vector mode, or on top of tiles faintly)
   double mpp = 156543.03 * cos(la * M_PI / 180) / (1 << z);
   const float steps[] = {10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000};
@@ -246,7 +315,9 @@ void pgMapDraw(bool full) {
   txt(step >= 1000 ? (String(step / 1000, step >= 10000 ? 0 : 1) + "KM").c_str() : (String((int)step) + "M").c_str(), 6, SCR_H - 52, TH.fg, TH.small);
   // buttons
   drawBtn(BZ_IN, "+"); drawBtn(BZ_OUT, "-"); drawBtn(BZ_FOL, g_follow ? "@" : "o", g_follow);
-  txtf(4, BAR_H + 3, TH.dim, TH.small, textdatum_t::top_left, "Z%d %s", z, tiles ? "TILES" : (g_sdOk ? "GRID (NO TILES)" : "GRID (NO SD)"));
+  txtf(4, BAR_H + 3, tiles ? TH.fg : TH.dim, TH.small, textdatum_t::top_left, "Z%d %s%s", z, tiles ? (z > TILE_MAXZ ? "USGS TOPO (ZOOMED)" : "USGS TOPO") : "GRID", g_sdOk ? "" : "  NO SD");
+  if (g_tileNote[0]) txt(g_tileNote, 4, BAR_H + 16, TH.caution, TH.small);
+  if (tiles) txt("USGS NATIONAL MAP", SCR_W - 4, SCR_H - 42, TH.dim, TH.small, textdatum_t::top_right);
   // info strip
   tft.fillRect(0, SCR_H - 30, SCR_W, 30, TH.bg); tft.drawFastHLine(0, SCR_H - 30, SCR_W, TH.line);
   if (!G.fix) txt("NO GPS FIX - SHOWING HOME/CITY", 4, SCR_H - 22, TH.caution, TH.body);
@@ -296,10 +367,42 @@ void pgMapPick(int i, const TouchEv& at) {
 }
 
 // ------------------------------------------------------------------ GPS
+// Buttons along the bottom (kept clear of the 22 px page-flip edges). CLEAR needs a second tap within 4 s.
+static const Btn GPB[3] = {{24, 206, 88, 30}, {116, 206, 88, 30}, {208, 206, 88, 30}};
+static uint32_t g_clearArmed = 0;
+static bool clearArmed() { return g_clearArmed && millis() - g_clearArmed < 4000; }
+static void gpsButtons() {
+  drawBtn(GPB[0], "RESET HOME", false, TH.caution);
+  drawBtn(GPB[1], "ADD WAYPT", false, TH.fg);
+  if (clearArmed()) drawBtn(GPB[2], "TAP AGAIN", true, TH.warn);
+  else drawBtn(GPB[2], g_wpCount ? "CLEAR WPTS" : "NO WPTS", false, g_wpCount ? TH.warn : TH.low);
+}
+bool pgGpsEv(const TouchEv& e) {
+  if (e.type != EV_TAP) return false;
+  if (hit(GPB[0], e.x, e.y)) {
+    if (!G.fix) toast("NO GPS FIX", TH.warn);
+    else { setHomeHere({G.lat, G.lon}); char m[40]; snprintf(m, sizeof(m), "HOME SET %.5f %.5f", G.lat, G.lon); toast(m); }
+    g_clearArmed = 0; requestFullRedraw(); return true;
+  }
+  if (hit(GPB[1], e.x, e.y)) {
+    if (!G.fix) toast("NO GPS FIX", TH.warn);
+    else if (addWaypoint({G.lat, G.lon})) { char m[32]; snprintf(m, sizeof(m), "SAVED %s", g_wp[g_wpCount - 1].name); toast(m); }
+    else toast("WAYPOINT LIST FULL (24)", TH.warn);
+    g_clearArmed = 0; requestFullRedraw(); return true;
+  }
+  if (hit(GPB[2], e.x, e.y)) {
+    if (!g_wpCount) { toast("NO WAYPOINTS"); return true; }
+    if (clearArmed()) { int n = g_wpCount; clearWaypoints(); g_clearArmed = 0; char m[32]; snprintf(m, sizeof(m), "CLEARED %d WAYPOINTS", n); toast(m); }
+    else { g_clearArmed = millis(); char m[40]; snprintf(m, sizeof(m), "TAP AGAIN TO CLEAR %d", g_wpCount); toast(m, TH.warn); }
+    requestFullRedraw(); return true;
+  }
+  return false;
+}
 void pgGpsDraw(bool full) {
   if (full) clearContent();
+  if (g_clearArmed && !clearArmed()) g_clearArmed = 0;     // confirm window ran out: button goes back to CLEAR
   tft.startWrite();
-  tft.fillRect(0, BAR_H, 186, SCR_H - BAR_H, TH.bg);
+  tft.fillRect(0, BAR_H, 186, 204 - BAR_H, TH.bg);
   int y = 20;
   if (G.chars == 0 && millis() > 6000) { txt("NO NMEA DATA FROM GPS", 6, y, TH.warn, TH.body); txt("CHECK WIRING: GPS TX -> IO35/22", 6, y + 18, TH.dim, TH.small); y += 36; }
   else if (!G.fix) { txtf(6, y, TH.caution, TH.body, textdatum_t::top_left, "SEARCHING  %d SATS IN VIEW", G.satsView); y += 22; }
@@ -319,7 +422,7 @@ void pgGpsDraw(bool full) {
   for (int i = 0; i < 6; i++) label(6 + (i % 2) * 92, max(y, 100) + (i / 2) * 26, k[i], v[i], i == 3 && G.hdop > 5 ? TH.caution : 0);
   // compass with arrows to home and selected waypoint
   int cx = 252, cy = 110, r = 56;
-  tft.fillRect(188, BAR_H, SCR_W - 188, SCR_H - BAR_H, TH.bg);
+  tft.fillRect(188, BAR_H, SCR_W - 188, 204 - BAR_H, TH.bg);
   tft.drawCircle(cx, cy, r, TH.line); tft.drawCircle(cx, cy, r - 1, TH.line);
   for (int d = 0; d < 360; d += 30) { float a = d * 0.0174533f; tft.drawLine(cx + (r - 5) * sinf(a), cy - (r - 5) * cosf(a), cx + r * sinf(a), cy - r * cosf(a), TH.dim); }
   txt("N", cx, cy - r - 1, TH.fg, TH.small, textdatum_t::bottom_center);
@@ -331,15 +434,18 @@ void pgGpsDraw(bool full) {
   if (G.fix && g_wpSel >= 0) { float b = bearingDeg(G.lat, G.lon, g_wp[g_wpSel].lat, g_wp[g_wpSel].lon); arrow(b, TH.warn, r - 18);
     txtf(cx, ly, TH.warn, TH.small, textdatum_t::top_center, "%s %s %s", g_wp[g_wpSel].name, fmtDist(distMi(G.lat, G.lon, g_wp[g_wpSel].lat, g_wp[g_wpSel].lon)).c_str(), compass16(b)); ly += 12; }
   if (G.fix && G.kmh > 1.5f) arrow(G.course, TH.fg, r - 28);
-  if (!g_homeSet) txt("HOLD: SET HOME", cx, ly, TH.low, TH.small, textdatum_t::top_center);
+  if (!g_homeSet && ly < 196) txt("NO HOME SET", cx, ly, TH.low, TH.small, textdatum_t::top_center);
+  if (g_wpCount && ly + 12 < 204) txtf(cx, ly + (g_homeSet ? 0 : 12), TH.dim, TH.small, textdatum_t::top_center, "%d WAYPOINT%s", g_wpCount, g_wpCount > 1 ? "S" : "");
+  gpsButtons();
   tft.endWrite();
 }
-int pgGpsMenu(const char** it) { it[0] = "SET HOME (GPS FIX)"; it[1] = "ADD WAYPOINT (GPS FIX)"; it[2] = "NEXT WAYPOINT"; it[3] = "CLEAR HOME"; return 4; }
+int pgGpsMenu(const char** it) { it[0] = "SET HOME (GPS FIX)"; it[1] = "ADD WAYPOINT (GPS FIX)"; it[2] = "NEXT WAYPOINT"; it[3] = "CLEAR HOME"; it[4] = "CLEAR ALL WAYPOINTS"; return 5; }
 void pgGpsPick(int i, const TouchEv&) {
   if (i == 0) { if (G.fix) { setHomeHere({G.lat, G.lon}); toast("HOME SET"); } else toast("NO GPS FIX", TH.warn); }
   if (i == 1) { if (G.fix && addWaypoint({G.lat, G.lon})) toast("WAYPOINT ADDED"); else toast(G.fix ? "WAYPOINT LIST FULL" : "NO GPS FIX", TH.warn); }
   if (i == 2 && g_wpCount) { g_wpSel = (g_wpSel + 1) % g_wpCount; pointsSave(); }
   if (i == 3) { g_homeSet = false; pointsSave(); }
+  if (i == 4) { clearWaypoints(); toast("WAYPOINTS CLEARED"); }   // reached through a menu = already a deliberate second step
   requestFullRedraw();
 }
 

@@ -232,7 +232,9 @@ void pgLaunchDraw(bool full) {
       const char* nm = strchr(ll->ship.name, '|'); nm = nm ? nm + 2 : ll->ship.name;
       char n[40]; strlcpy(n, up(nm), sizeof(n)); txt(n, 8, 36, TH.fg, TH.body);
       char d[24]; fmtLocalTime(ll->ship.net, d, sizeof(d), "%a %b %d %H:%M"); txtf(8, 76, TH.dim, TH.small, textdatum_t::top_left, "NET %s  %s", up(d), ll->ship.status);
-    } else txt(ll->ok ? "NO STARSHIP ON THE MANIFEST" : "LOADING (LAUNCH LIBRARY 2)", 8, 40, TH.low, TH.body);
+    } else if (ll->shipChecked && !ll->shipErr) txt("NO UPCOMING STARSHIP LISTED", 8, 40, TH.low, TH.body);
+    else if (ll->shipErr) { txtf(8, 40, TH.caution, TH.body, textdatum_t::top_left, ll->shipErr == 429 ? "LL2 RATE LIMIT - RETRY IN 1 H" : "LL2 ERROR %d - RETRYING", ll->shipErr); }
+    else txt("LOADING (LAUNCH LIBRARY 2)", 8, 40, TH.low, TH.body);
     txt("SPACEX UPCOMING", 4, 100, TH.dim, TH.small);
     for (int i = 0; i < ll->n; i++) {
       int y = 112 + i * 25; const Launch& x = ll->l[i];

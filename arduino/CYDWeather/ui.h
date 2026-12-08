@@ -27,11 +27,21 @@ void statusBar(const char* pageName, int idx, int count, bool force);
 // ---- touch
 enum EvType : uint8_t { EV_NONE, EV_TAP, EV_LONG, EV_SWIPE_L, EV_SWIPE_R, EV_SWIPE_U, EV_SWIPE_D };
 struct TouchEv { EvType type; int16_t x, y; };
-void touchBegin();
-bool touchRaw(int& rx, int& ry, int& z);
+void touchBegin();                       // pins + boot self-test (prints [touch] lines)
+bool touchRaw(int& rx, int& ry, int& z); // validated raw sample (false = no touch / rejected)
 bool touchRead(int& x, int& y);
 TouchEv touchPoll();
-void touchCalibrate();
+void touchReset();                       // forget a half-seen press (after a modal read the panel itself)
+extern int16_t g_barNextX;               // status bar: x of the NEXT-page arrow box (PREV box is at x 0..23)
+bool touchCalibrate(uint32_t cornerTimeoutMs = 15000);   // 4-corner; true = saved
+void touchSelfTest(bool verbose);        // idle samples + decoder search (no touch needed)
+bool touchOk();                          // self-test saw plausible XPT2046 data
+bool bootButton();                       // BOOT (IO0) held
+void touchLiveDump(uint32_t ms);         // Serial: raw/mapped samples for a few seconds
+
+// ---- Serial Monitor fallback (115200, line ending = Newline): help / wifi / cal / touch
+void serialCliPoll();
+extern volatile bool g_serialWifiDone;   // set when a Wi-Fi join finished over Serial
 
 // ---- widgets
 struct Btn { int16_t x, y, w, h; };
@@ -46,3 +56,6 @@ void textViewer(const char* title, const char* body, uint16_t col = 0);
 void toast(const char* msg, uint16_t col = 0);
 bool toastExpired();       // true once when a toast should be wiped (page full redraw)
 void uiIdle();             // called from blocking loops
+extern void (*g_uiIdleHook)();      // optional: called from every blocking UI loop (e.g. animate the Grok face in the keyboard)
+extern void (*g_uiRedrawHook)();    // optional: called after a modal repaints its screen
+extern void (*g_uiKeyHook)();       // optional: keyboard added/removed a character

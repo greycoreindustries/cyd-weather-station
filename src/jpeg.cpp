@@ -32,11 +32,22 @@ static UINT jin(JDEC* jd, BYTE* buf, UINT n) {
 static UINT jout(JDEC* jd, void* bmp, JRECT* r) {
   JCtx* c = (JCtx*)jd->device;
   int w = r->right - r->left + 1, h = r->bottom - r->top + 1;
-  int x = c->ox + r->left, y = c->oy + r->top - c->o.cropTop;
   const JpegOpts& o = c->o;
+  const int u = o.up > 1 ? o.up : 1;
+  int x = c->ox + r->left * u, y = c->oy + (r->top - c->o.cropTop) * u;
   if (y >= o.clipY + o.clipH) return 0;              // below the box: stop decoding early
-  if (y + h <= o.clipY || x >= o.clipX + o.clipW || x + w <= o.clipX) return 1;
+  if (y + h * u <= o.clipY || x >= o.clipX + o.clipW || x + w * u <= o.clipX) return 1;
   const uint8_t* p = (const uint8_t*)bmp;
+  if (u > 1) {                                       // over-zoomed map tile: every pixel becomes a u x u square
+    static uint16_t row[16 * 8];
+    int cx0 = max(x, o.clipX), cx1 = min(x + w * u, o.clipX + o.clipW);
+    for (int yy = 0; yy < h; yy++, p += 3 * w) {
+      for (int xx = 0; xx < w; xx++) { uint16_t col = lgfx::color565(p[3 * xx], p[3 * xx + 1], p[3 * xx + 2]); for (int k = 0; k < u; k++) row[xx * u + k] = col; }
+      for (int k = 0; k < u; k++) { int sy = y + yy * u + k; if (sy < o.clipY || sy >= o.clipY + o.clipH) continue;
+        tft.pushImage(cx0, sy, cx1 - cx0, 1, (const lgfx::rgb565_t*)&row[cx0 - x]); }
+    }
+    return 1;
+  }
   if (!o.keyBlack) {
     for (int i = 0; i < w * h; i++, p += 3) c->line[i] = lgfx::color565(p[0], p[1], p[2]);
     // clip

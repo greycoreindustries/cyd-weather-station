@@ -5,6 +5,12 @@
 #include <SPI.h>
 #include <TinyGPSPlus.h>
 #include <sys/time.h>
+#include <new>
+#include <exception>
+#include <cxxabi.h>
+#include <esp_heap_caps.h>
+#include "esp32/rom/ets_sys.h"
+#include <esp_timer.h>
 
 Settings S;
 bool g_homeSet = false; GeoPt g_home{0, 0};
@@ -15,12 +21,17 @@ bool g_sdOk = false;
 static SPIClass sdSpi(VSPI);
 
 // ---------------------------------------------------------------- settings (NVS)
+bool prefsOpen(Preferences& p, const char* ns) {
+  // Read-write: a read-only begin() logs nvs_open failed: NOT_FOUND when the
+  // namespace has never been created (first boot, no saved Wi-Fi yet).
+  return p.begin(ns, false);
+}
 void settingsLoad() {
-  Preferences p; p.begin("cfg", true);
+  Preferences p; if (!prefsOpen(p, "cfg")) return;
   if (p.isKey("s") && p.getBytesLength("s") == sizeof(Settings)) p.getBytes("s", &S, sizeof(Settings));
   p.end();
 }
-void settingsSave() { Preferences p; p.begin("cfg", false); p.putBytes("s", &S, sizeof(Settings)); p.end(); }
+void settingsSave() { Preferences p; if (!prefsOpen(p, "cfg")) return; p.putBytes("s", &S, sizeof(Settings)); p.end(); }
 
 // ---------------------------------------------------------------- home + waypoints
 // Stored in NVS always (works without a card) and mirrored to /cyd/waypoints.csv on SD
@@ -35,14 +46,14 @@ static void pointsToSd() {
   f.close();
 }
 void pointsSave() {
-  Preferences p; p.begin("pts", false);
+  Preferences p; if (!prefsOpen(p, "pts")) return;
   p.putBool("hs", g_homeSet); p.putBytes("home", &g_home, sizeof(g_home));
   p.putInt("n", g_wpCount); p.putBytes("wp", g_wp, sizeof(Waypoint) * g_wpCount); p.putInt("sel", g_wpSel);
   p.end();
   pointsToSd();
 }
 void pointsLoad() {
-  Preferences p; p.begin("pts", true);
+  Preferences p; if (!prefsOpen(p, "pts")) return;
   g_homeSet = p.getBool("hs", false); p.getBytes("home", &g_home, sizeof(g_home));
   g_wpCount = constrain(p.getInt("n", 0), 0, MAX_WAYPOINTS);
   if (g_wpCount) p.getBytes("wp", g_wp, sizeof(Waypoint) * g_wpCount);
@@ -81,6 +92,7 @@ void deleteWaypoint(int i) {
   for (int k = i; k < g_wpCount - 1; k++) g_wp[k] = g_wp[k + 1];
   g_wpCount--; if (g_wpSel >= g_wpCount) g_wpSel = g_wpCount - 1; pointsSave();
 }
+void clearWaypoints() { g_wpCount = 0; g_wpSel = -1; pointsSave(); }
 void clearTrack() { g_trackCount = 0; g_trackHead = 0; }
 void trackAdd(const GeoPt& p) {
   if (g_trackCount) {
@@ -105,7 +117,7 @@ static HardwareSerial GpsSerialA(1);
 static HardwareSerial GpsSerialB(2);
 void gpsBegin() {
   GpsSerialA.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, -1);
-  GpsSerialB.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX2, -1);
+  if (PIN_GPS_RX2 >= 0) GpsSerialB.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX2, -1);
 }
 void gpsLoop() {
   while (GpsSerialA.available()) gps.encode(GpsSerialA.read());
@@ -260,5 +272,52 @@ String fmtSpeed(float mph) { char b[12]; if (S.metric) snprintf(b, sizeof(b), "%
 void ledSet(bool r, bool g, bool b) { digitalWrite(PIN_LED_R, !r); digitalWrite(PIN_LED_G, !g); digitalWrite(PIN_LED_B, !b); }
 void beep(int hz, int ms) {
   if (!S.sound) return;
+  if (PIN_AMP_EN >= 0) digitalWrite(PIN_AMP_EN, LOW);     // Elegoo board: amp enable is active LOW
   ledcSetup(2, hz, 8); ledcAttachPin(PIN_SPEAKER, 2); ledcWrite(2, 128); delay(ms); ledcWrite(2, 0); ledcDetachPin(PIN_SPEAKER);
+  if (PIN_AMP_EN >= 0) digitalWrite(PIN_AMP_EN, HIGH);
 }
+
+// ------------------------------------------------------------------ crash diagnostics + allocation safety
+// An uncaught C++ exception (std::bad_alloc from `new`, or anything else) used to end in a bare
+// "abort() was called" from inside the unwinder. Now: operator new never throws (it waits for the
+// network task to give memory back, then logs and restarts cleanly), failed heap allocations are
+// logged with size + task, and any other uncaught exception prints its type before restarting.
+static volatile uint32_t g_jobMin8 = 0xFFFFFFFF;
+uint32_t heapFree8() { return heap_caps_get_free_size(MALLOC_CAP_8BIT); }
+uint32_t heapMax8() { return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT); }
+void heapJobBegin() { g_jobMin8 = heap_caps_get_free_size(MALLOC_CAP_8BIT); }
+uint32_t heapJobMin() { return g_jobMin8; }
+void heapSample() { uint32_t f = heap_caps_get_free_size(MALLOC_CAP_8BIT); if (f < g_jobMin8) g_jobMin8 = f; }
+static void fatalRestart(const char* why, size_t n) {
+  ets_printf("\n[fatal] %s size=%u task=%s core=%d dram=%u/%u min=%u stackFree=%u\n", why, (unsigned)n,
+    pcTaskGetName(nullptr), (int)xPortGetCoreID(), (unsigned)heapFree8(), (unsigned)heapMax8(),
+    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  delay(80); esp_restart();
+}
+static void onTerminate() {
+  const std::type_info* t = abi::__cxa_current_exception_type();
+  fatalRestart(t ? t->name() : "terminate() without exception", 0);
+}
+static void onAllocFail(size_t size, uint32_t caps, const char* fn) {
+  uint32_t f = heapFree8(); if (f < g_jobMin8) g_jobMin8 = f;
+  ets_printf("[oom] %s size=%u caps=0x%x task=%s dram=%u/%u\n", fn ? fn : "?", (unsigned)size, (unsigned)caps,
+    pcTaskGetName(nullptr), (unsigned)f, (unsigned)heapMax8());
+}
+void diagBegin() {
+  std::set_terminate(onTerminate);
+  heap_caps_register_failed_alloc_callback(onAllocFail);
+}
+void heapLog(const char* tag) {
+  Serial.printf("[heap] %-10s dram=%u/%u min=%u int=%u/%u\n", tag, heapFree8(), heapMax8(),
+    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+}
+static void* newOrWait(size_t n) {
+  if (!n) n = 1;
+  for (int i = 0;; i++) {
+    void* p = malloc(n); if (p) return p;
+    if (i >= 60 || xPortInIsrContext() || xTaskGetSchedulerState() != taskSCHEDULER_RUNNING) fatalRestart("out of memory in new", n);
+    vTaskDelay(pdMS_TO_TICKS(50));      // a TLS handshake or JSON parse on the other core is usually just borrowing it
+  }
+}
+void* operator new(size_t n) { return newOrWait(n); }
+void* operator new[](size_t n) { return newOrWait(n); }

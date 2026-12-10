@@ -202,3 +202,7 @@ sd_card_template/         copy to the SD card root
 ## License
 
 [MIT](LICENSE) © 2026 Greycore Industries
+
+## 3D-printed parts
+
+- [hardware/stylus-clip/](hardware/stylus-clip/): low-profile PETG clip for the CYD stylus, superglued to the side of the case (fit confirmed Dec 9, 2026).
